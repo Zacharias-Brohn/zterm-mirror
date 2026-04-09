@@ -4,7 +4,7 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc="A GPU-accelerated terminal emulator for Wayland"
 arch=('x86_64')
-url="https://github.com/Zacharias-Brohn/zterm"
+url="https://git.zach-dev.cc/zach/zterm"
 license=('MIT')
 depends=(
 	'fontconfig'
