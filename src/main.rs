@@ -879,7 +879,7 @@ fn remove_pid_file() {
 /// - Last segment is bold
 /// - Section has a dark gray background color (#282828)
 /// - Section ends with powerline arrow transition
-fn build_cwd_section(cwd: &str) -> StatuslineSection {
+fn build_cwd_section(cwd: &str, is_light: bool) -> StatuslineSection {
     // Colors to cycle through (skip 0 and 1 which are often near-white in custom schemes)
     const COLORS: [u8; 6] = [2, 3, 4, 5, 6, 7];
 
@@ -903,7 +903,12 @@ fn build_cwd_section(cwd: &str) -> StatuslineSection {
     if segments.is_empty() {
         // Root directory
         components.push(StatuslineComponent::new(" \u{F07C} / ").fg(COLORS[0]));
-        return StatuslineSection::with_rgb_bg(0x28, 0x28, 0x28)
+        let (bg_r, bg_g, bg_b) = if is_light {
+            (0xE0, 0xE0, 0xE0)
+        } else {
+            (0x28, 0x28, 0x28)
+        };
+        return StatuslineSection::with_rgb_bg(bg_r, bg_g, bg_b)
             .with_components(components);
     }
 
@@ -940,8 +945,12 @@ fn build_cwd_section(cwd: &str) -> StatuslineSection {
     // Add trailing space for padding before the powerline arrow
     components.push(StatuslineComponent::new(" "));
 
-    // Use dark gray (#282828) as section background
-    StatuslineSection::with_rgb_bg(0x28, 0x28, 0x28).with_components(components)
+    let (bg_r, bg_g, bg_b) = if is_light {
+        (0xE0, 0xE0, 0xE0)
+    } else {
+        (0x28, 0x28, 0x28)
+    };
+    StatuslineSection::with_rgb_bg(bg_r, bg_g, bg_b).with_components(components)
 }
 
 /// Git repository status information.
@@ -1101,7 +1110,7 @@ fn get_git_status(cwd: &str) -> Option<GitStatus> {
 
 /// Build a statusline section for git status.
 /// Returns None if not in a git repository.
-fn build_git_section(cwd: &str) -> Option<StatuslineSection> {
+fn build_git_section(cwd: &str, is_light: bool) -> Option<StatuslineSection> {
     let status = get_git_status(cwd)?;
 
     // Determine foreground color based on state (matching oh-my-posh template)
@@ -1111,13 +1120,29 @@ fn build_git_section(cwd: &str) -> Option<StatuslineSection> {
     // 3. If both ahead and behind: #ff4500 (red-orange)
     // 4. If ahead or behind: #B388FF (purple)
     let fg_color: (u8, u8, u8) = if status.ahead > 0 && status.behind > 0 {
-        (0xff, 0x45, 0x00) // #ff4500 - red-orange
+        if is_light {
+            (0xCC, 0x37, 0x00)
+        } else {
+            (0xff, 0x45, 0x00)
+        } // red-orange (darker for light mode)
     } else if status.ahead > 0 || status.behind > 0 {
-        (0xB3, 0x88, 0xFF) // #B388FF - purple
+        if is_light {
+            (0x7B, 0x4C, 0xCC)
+        } else {
+            (0xB3, 0x88, 0xFF)
+        } // purple (darker for light mode)
     } else if status.working_changed > 0 || status.staging_changed > 0 {
-        (0xFF, 0x92, 0x48) // #FF9248 - orange
+        if is_light {
+            (0xC0, 0x60, 0x10)
+        } else {
+            (0xFF, 0x92, 0x48)
+        } // orange (darker for light mode)
     } else {
-        (0x0d, 0xa3, 0x00) // #0da300 - green
+        if is_light {
+            (0x0A, 0x7D, 0x00)
+        } else {
+            (0x0d, 0xa3, 0x00)
+        } // green (darker for light mode)
     };
 
     let mut components = Vec::new();
@@ -1192,9 +1217,15 @@ fn build_git_section(cwd: &str) -> Option<StatuslineSection> {
             .rgb_fg(fg_color.0, fg_color.1, fg_color.2),
     );
 
-    // Background: #232323
+    // Background
+    let (bg_r, bg_g, bg_b) = if is_light {
+        (0xD0, 0xD0, 0xD0) // Light mode background
+    } else {
+        (0x23, 0x23, 0x23) // Dark mode background
+    };
+
     Some(
-        StatuslineSection::with_rgb_bg(0x23, 0x23, 0x23)
+        StatuslineSection::with_rgb_bg(bg_r, bg_g, bg_b)
             .with_components(components),
     )
 }
@@ -1293,6 +1324,8 @@ struct App {
     shutdown: Arc<AtomicBool>,
     /// Current mouse cursor position.
     cursor_position: PhysicalPosition<f64>,
+    /// Where the mouse was last pressed (for drag selection threshold).
+    mouse_down_pos: Option<PhysicalPosition<f64>>,
     /// Frame counter for FPS logging.
     frame_count: u64,
     /// Last time we logged FPS.
@@ -1345,6 +1378,7 @@ impl App {
             event_loop_proxy: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             cursor_position: PhysicalPosition::new(0.0, 0.0),
+            mouse_down_pos: None,
             frame_count: 0,
             last_frame_log: std::time::Instant::now(),
             should_create_window: false,
@@ -2019,8 +2053,12 @@ impl App {
                         if let Some(ref custom) = pane.custom_statusline {
                             StatuslineContent::Raw(custom.clone())
                         } else if let Some(cwd) = pane.pty.foreground_cwd() {
-                            let mut sections = vec![build_cwd_section(&cwd)];
-                            if let Some(git_section) = build_git_section(&cwd) {
+                            let is_light = pane.terminal.palette.is_light();
+                            let mut sections =
+                                vec![build_cwd_section(&cwd, is_light)];
+                            if let Some(git_section) =
+                                build_git_section(&cwd, is_light)
+                            {
                                 sections.push(git_section);
                             }
                             StatuslineContent::Sections(sections)
@@ -2980,6 +3018,63 @@ impl ApplicationHandler<UserEvent> for App {
                             }
                         }
                     }
+                } else if let Some(down_pos) = self.mouse_down_pos {
+                    if !self.has_mouse_tracking() {
+                        let dx = position.x - down_pos.x;
+                        let dy = position.y - down_pos.y;
+                        let distance_sq = dx * dx + dy * dy;
+
+                        let cell_width = self
+                            .renderer
+                            .as_ref()
+                            .map(|r| r.cell_metrics.cell_width as f64)
+                            .unwrap_or(8.0);
+                        let threshold = cell_width * 0.5;
+
+                        if distance_sq > threshold * threshold {
+                            // Dragged far enough, start selection
+                            if let Some(renderer) = &self.renderer {
+                                if let Some((start_col, start_screen_row)) =
+                                    renderer
+                                        .pixel_to_cell(down_pos.x, down_pos.y)
+                                {
+                                    if let Some((end_col, end_screen_row)) =
+                                        renderer.pixel_to_cell(
+                                            position.x, position.y,
+                                        )
+                                    {
+                                        let scroll_offset =
+                                            self.get_scroll_offset() as isize;
+                                        let start_pos = CellPosition {
+                                            col: start_col,
+                                            row: start_screen_row as isize
+                                                - scroll_offset,
+                                        };
+                                        let end_pos = CellPosition {
+                                            col: end_col,
+                                            row: end_screen_row as isize
+                                                - scroll_offset,
+                                        };
+
+                                        if let Some(tab) = self.active_tab_mut()
+                                        {
+                                            if let Some(pane) =
+                                                tab.active_pane_mut()
+                                            {
+                                                pane.selection =
+                                                    Some(Selection {
+                                                        start: start_pos,
+                                                        end: end_pos,
+                                                    });
+                                                pane.is_selecting = true;
+                                                self.request_redraw();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -3022,37 +3117,16 @@ impl ApplicationHandler<UserEvent> for App {
                 } else if button == MouseButton::Left {
                     match state {
                         ElementState::Pressed => {
-                            if let Some(renderer) = &self.renderer {
-                                if let Some((col, screen_row)) = renderer
-                                    .pixel_to_cell(
-                                        self.cursor_position.x,
-                                        self.cursor_position.y,
-                                    )
-                                {
-                                    let scroll_offset =
-                                        self.get_scroll_offset();
-                                    let content_row = screen_row as isize
-                                        - scroll_offset as isize;
-                                    let pos = CellPosition {
-                                        col,
-                                        row: content_row,
-                                    };
-                                    log::debug!("Selection started at col={}, content_row={}, screen_row={}, scroll_offset={}", col, content_row, screen_row, scroll_offset);
-                                    if let Some(tab) = self.active_tab_mut() {
-                                        if let Some(pane) =
-                                            tab.active_pane_mut()
-                                        {
-                                            pane.selection = Some(Selection {
-                                                start: pos,
-                                                end: pos,
-                                            });
-                                            pane.is_selecting = true;
-                                        }
-                                    }
+                            self.mouse_down_pos = Some(self.cursor_position);
+                            if let Some(tab) = self.active_tab_mut() {
+                                if let Some(pane) = tab.active_pane_mut() {
+                                    pane.selection = None;
+                                    pane.is_selecting = false;
                                 }
                             }
                         }
                         ElementState::Released => {
+                            self.mouse_down_pos = None;
                             let was_selecting = self
                                 .active_pane()
                                 .map(|p| p.is_selecting)
