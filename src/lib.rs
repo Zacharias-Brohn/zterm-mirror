@@ -20,3 +20,4 @@ pub mod statusline;
 pub mod terminal;
 pub mod simd_utf8;
 pub mod vt_parser;
+mod vt_test_osc;
