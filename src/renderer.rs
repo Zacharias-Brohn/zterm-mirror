@@ -2150,10 +2150,6 @@ impl Renderer {
         let rows = terminal.rows;
         let total_cells = cols * rows;
         
-        // TEMPORARY DEBUG: Force full rebuild every frame to test if dirty-line tracking is the issue
-        // TODO: Remove this once the rendering bug is fixed
-        self.cells_dirty = true;
-        
         // Check if grid size changed - need full rebuild
         let size_changed = self.last_grid_size != (cols, rows);
         if size_changed {
