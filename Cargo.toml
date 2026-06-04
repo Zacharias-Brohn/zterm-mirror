@@ -79,6 +79,7 @@ base64 = "0.22"
 gix = { version = "0.84", features = ["max-performance", "parallel", "status", "blob-diff"] }
 gix-diff = "0.64"
 gix-status = "0.31"
+gix-revwalk = "0.32"
 
 # Image processing (Kitty graphics protocol)
 image = { version = "0.25", default-features = false, features = ["png", "gif"] }
