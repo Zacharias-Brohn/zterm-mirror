@@ -219,6 +219,8 @@ impl Pane {
 /// Geometry of a pane in pixels.
 #[derive(Debug, Clone, Copy)]
 struct PaneGeometry {
+    /// Pane ID.
+    pane_id: PaneId,
     /// Left edge in pixels.
     x: f32,
     /// Top edge in pixels.
@@ -260,6 +262,7 @@ impl SplitNode {
         SplitNode::Leaf {
             pane_id,
             geometry: PaneGeometry {
+                pane_id,
                 x: 0.0,
                 y: 0.0,
                 width: 0.0,
@@ -295,13 +298,14 @@ impl SplitNode {
         _border_width: f32,
     ) -> (f32, f32) {
         match self {
-            SplitNode::Leaf { geometry, .. } => {
+            SplitNode::Leaf { pane_id, geometry } => {
                 // Calculate how many cells fit
                 let cols = (width / cell_width).floor() as usize;
                 let rows = (height / cell_height).floor() as usize;
                 // Store the full allocated dimensions (not just cell-aligned)
                 // This ensures edge glow and pane dimming cover the full pane area
                 *geometry = PaneGeometry {
+                    pane_id: *pane_id,
                     x,
                     y,
                     width,  // Full allocated width
@@ -432,6 +436,30 @@ impl SplitNode {
             SplitNode::Split { first, second, .. } => {
                 first.collect_geometries(geometries);
                 second.collect_geometries(geometries);
+            }
+        }
+    }
+
+    /// Find the geometry of the pane that contains the given pixel position.
+    fn find_pane_at_pixel(&self, x: f64, y: f64) -> Option<PaneGeometry> {
+        match self {
+            SplitNode::Leaf { geometry, .. } => {
+                if x >= geometry.x as f64
+                    && x < (geometry.x + geometry.width) as f64
+                    && y >= geometry.y as f64
+                    && y < (geometry.y + geometry.height) as f64
+                {
+                    Some(*geometry)
+                } else {
+                    None
+                }
+            }
+            SplitNode::Split {
+                first, second, ..
+            } => {
+                first
+                    .find_pane_at_pixel(x, y)
+                    .or_else(|| second.find_pane_at_pixel(x, y))
             }
         }
     }
@@ -833,6 +861,17 @@ impl Tab {
     fn child_exited(&mut self) -> bool {
         self.check_exited_panes()
     }
+
+    /// Focus a specific pane by ID. Returns true if focus changed.
+    fn focus_pane_by_id(&mut self, pane_id: PaneId) -> bool {
+        if self.panes.contains_key(&pane_id) {
+            let old = self.active_pane;
+            self.active_pane = pane_id;
+            old != pane_id
+        } else {
+            false
+        }
+    }
 }
 
 /// PID file location for single-instance support.
@@ -854,7 +893,6 @@ fn signal_existing_instance() -> bool {
 
             if alive {
                 // Send SIGUSR1 to show window
-                log::info!("Signaling existing instance (PID {})", pid);
                 unsafe { libc::kill(pid, libc::SIGUSR1) };
                 return true;
             } else {
@@ -1416,13 +1454,8 @@ struct App {
 impl App {
     fn new() -> Self {
         let config = Config::load();
-        log::info!("Config: font_size={}", config.font_size);
 
         let action_map = config.keybindings.build_action_map();
-        log::info!("Action map built with {} bindings:", action_map.len());
-        for (key, action) in &action_map {
-            log::info!("  {:?} => {:?}", key, action);
-        }
 
         Self {
             window: None,
@@ -1463,7 +1496,6 @@ impl App {
 
     /// Reload configuration from disk and apply changes.
     fn reload_config(&mut self) {
-        log::info!("Reloading configuration...");
         let new_config = Config::load();
 
         // Check what changed and apply updates
@@ -1475,6 +1507,7 @@ impl App {
             > 0.01;
         let tab_bar_changed =
             new_config.tab_bar_position != self.config.tab_bar_position;
+        let new_font_size = new_config.font_size;
 
         // Update the config
         self.config = new_config;
@@ -1486,23 +1519,14 @@ impl App {
         if let Some(renderer) = &mut self.renderer {
             if opacity_changed {
                 renderer.set_background_opacity(self.config.background_opacity);
-                log::info!(
-                    "Updated background opacity to {}",
-                    self.config.background_opacity
-                );
             }
 
             if tab_bar_changed {
                 renderer.set_tab_bar_position(self.config.tab_bar_position);
-                log::info!(
-                    "Updated tab bar position to {:?}",
-                    self.config.tab_bar_position
-                );
             }
 
-            if font_size_changed {
-                renderer.set_font_size(self.config.font_size);
-                log::info!("Updated font size to {}", self.config.font_size);
+           if font_size_changed {
+                self.config.font_size = new_font_size;
                 // Font size change requires resize to recalculate cell dimensions
                 self.resize_all_panes();
             }
@@ -1510,8 +1534,6 @@ impl App {
 
         // Request redraw to apply visual changes
         self.request_redraw();
-
-        log::info!("Configuration reloaded successfully");
     }
 
     /// Request a window redraw if window is available.
@@ -1525,8 +1547,6 @@ impl App {
     /// Create a new tab and start its I/O thread.
     /// Returns the index of the new tab.
     fn create_tab(&mut self, cols: usize, rows: usize) -> Option<usize> {
-        log::info!("Creating new tab with {}x{} terminal", cols, rows);
-
         match Tab::new(cols, rows, self.config.scrollback_lines) {
             Ok(tab) => {
                 let tab_idx = self.tabs.len();
@@ -1539,11 +1559,6 @@ impl App {
                 self.tabs.push(tab);
                 self.active_tab = tab_idx;
 
-                log::info!(
-                    "Tab {} created (total: {})",
-                    tab_idx,
-                    self.tabs.len()
-                );
                 Some(tab_idx)
             }
             Err(e) => {
@@ -1749,17 +1764,6 @@ impl App {
                     }
                 }
                 
-                #[cfg(feature = "render_timing")]
-                {
-                    let elapsed = io_start.elapsed();
-                    log::info!("[IO-{}] Thread exiting: loops={} total_bytes={} elapsed={:?} throughput={:.1} MB/s",
-                        pane_id.0, loop_count, total_bytes_read, elapsed,
-                        total_bytes_read as f64 / elapsed.as_secs_f64() / 1_000_000.0);
-                }
-                
-                #[cfg(not(feature = "render_timing"))]
-                let _ = (io_start, loop_count, total_bytes_read); // silence unused warnings
-                
                 log::debug!("PTY I/O thread for pane {} exiting", pane_id.0);
             })
             .expect("Failed to spawn PTY I/O thread");
@@ -1770,8 +1774,6 @@ impl App {
         if self.window.is_some() {
             return; // Window already exists
         }
-
-        log::info!("Creating window");
 
         let mut window_attributes = Window::default_attributes()
             .with_title("ZTerm")
@@ -1802,13 +1804,10 @@ impl App {
         self.window = Some(window);
         self.renderer = Some(renderer);
         self.should_create_window = false;
-
-        log::info!("Window created: {}x{} cells", cols, rows);
     }
 
     /// Destroy the window but keep terminal state.
     fn destroy_window(&mut self) {
-        log::info!("Destroying window (keeping terminal alive)");
         self.renderer = None;
         self.window = None;
     }
@@ -1977,8 +1976,8 @@ impl App {
                         .saturating_sub(pane.last_scrollback_len)
                         as isize;
                     if let Some(ref mut selection) = pane.selection {
-                        selection.start.row -= lines_added;
-                        selection.end.row -= lines_added;
+                        selection.start.row = selection.start.row.saturating_sub(lines_added);
+                        selection.end.row = selection.end.row.saturating_sub(lines_added);
                     }
                     pane.last_scrollback_len = scrollback_len;
                 }
@@ -1990,6 +1989,7 @@ impl App {
         let active_tab_idx = self.active_tab;
         let fade_duration_ms = self.config.inactive_pane_fade_ms;
         let inactive_dim = self.config.inactive_pane_dim;
+        let has_pending_redraw = self.renderer.as_ref().map(|r| r.has_pending_redraw()).unwrap_or(false);
 
         if let Some(renderer) = &mut self.renderer {
             if let Some(tab) = self.tabs.get_mut(active_tab_idx) {
@@ -2019,7 +2019,8 @@ impl App {
                         .unwrap_or(false)
                 });
 
-                if !has_dirty_content && !self.needs_redraw && self.edge_glows.is_empty() && !fade_in_progress {
+            let has_selection = tab.panes.values().any(|p| p.selection.is_some());
+                if !has_dirty_content && !self.needs_redraw && self.edge_glows.is_empty() && !fade_in_progress && !has_selection && !has_pending_redraw {
                     let image_animation_in_progress = tab.panes.values().any(|p| {
                         p.terminal.image_storage.has_animations()
                     });
@@ -2083,14 +2084,9 @@ impl App {
                                 inactive_dim
                             });
 
-                        // Convert selection to screen coords for this pane
-                        let selection = if is_active {
-                            pane.selection.as_ref().and_then(|sel| {
-                                sel.to_screen_coords(scroll_offset, geom.rows)
-                            })
-                        } else {
-                            None
-                        };
+                        let selection = pane.selection.as_ref().and_then(|sel| {
+                            sel.to_screen_coords(scroll_offset, geom.rows)
+                        });
 
                         let render_info = PaneRenderInfo {
                             pane_id: pane_id.0,
@@ -2155,9 +2151,9 @@ impl App {
                             StatuslineContent::Sections(Vec::new())
                         }
                     })
-                    .unwrap_or_default();
+                .unwrap_or_default();
 
-                match renderer.render_panes(
+                 match renderer.render_panes(
                     &pane_render_data,
                     num_tabs,
                     active_tab_idx,
@@ -2165,12 +2161,16 @@ impl App {
                     self.config.edge_glow_intensity,
                     &statusline_content,
                 ) {
-                    Ok(_) => {
+                 Ok(_) => {
                         // Clear dirty lines after successful render (like Kitty's linebuf_mark_line_clean)
                         for (pane_id, _) in &geometries {
                             if let Some(pane) = tab.panes.get_mut(pane_id) {
                                 pane.terminal.clear_dirty_lines();
                             }
+                        }
+                        // Clear pending redraw and needs_redraw
+                        if let Some(renderer) = &mut self.renderer {
+                            renderer.clear_pending_redraw();
                         }
                         // Only clear needs_redraw if no pane fade is still in progress
                         let any_fade_in_progress = geometries.iter().any(|(pane_id, _)| {
@@ -2182,12 +2182,12 @@ impl App {
                                 })
                                 .unwrap_or(false)
                         });
-                        if !any_fade_in_progress {
+                        let any_selection = tab.panes.values().any(|p| p.selection.is_some());
+                        if !any_fade_in_progress && !any_selection {
                             self.needs_redraw = false;
                         }
                     }
                     Err(wgpu::SurfaceError::Lost) => {
-                        log::info!("RENDER LOST: resizing");
                         renderer.resize(renderer.width, renderer.height);
                     }
                     Err(wgpu::SurfaceError::OutOfMemory) => {
@@ -2273,6 +2273,19 @@ impl App {
             .unwrap_or(false)
     }
 
+    fn has_mouse_tracking_for_pane(&self, pane_id: PaneId) -> bool {
+        self.active_tab()
+            .and_then(|t| t.panes.get(&pane_id))
+            .map(|p| p.terminal.mouse_tracking != MouseTrackingMode::None)
+            .unwrap_or(false)
+    }
+
+    /// Find the pane geometry at a given pixel position in the active tab.
+    fn pane_at_pixel(&self, x: f64, y: f64) -> Option<PaneGeometry> {
+        self.active_tab()
+            .and_then(|t| t.split_root.find_pane_at_pixel(x, y))
+    }
+
     fn get_mouse_modifiers(&self) -> u8 {
         let mod_state = self.modifiers.state();
         let mut mods = 0u8;
@@ -2290,27 +2303,30 @@ impl App {
 
     fn send_mouse_event(
         &mut self,
+        pane_id: PaneId,
         button: u8,
         col: u16,
         row: u16,
         pressed: bool,
         is_motion: bool,
     ) {
-        let seq = {
-            let Some(pane) = self.active_pane() else {
-                return;
-            };
-            pane.terminal.encode_mouse(
-                button,
-                col,
-                row,
-                pressed,
-                is_motion,
-                self.get_mouse_modifiers(),
-            )
+        let modifiers = self.get_mouse_modifiers();
+        let Some(tab) = self.active_tab_mut() else {
+            return;
         };
+        let Some(pane) = tab.panes.get_mut(&pane_id) else {
+            return;
+        };
+        let seq = pane.terminal.encode_mouse(
+            button,
+            col,
+            row,
+            pressed,
+            is_motion,
+            modifiers,
+        );
         if !seq.is_empty() {
-            self.write_to_pty(&seq);
+            pane.pty.write(&seq);
         }
     }
 
@@ -2369,8 +2385,6 @@ impl App {
             return false;
         };
 
-        log::info!("Executing action: {:?}", action);
-
         self.execute_action(action);
         true
     }
@@ -2384,13 +2398,19 @@ impl App {
                 self.paste_from_clipboard();
             }
             Action::NewTab => {
-                if let Some(renderer) = &self.renderer {
-                    let (cols, rows) = renderer.terminal_size();
-                    self.create_tab(cols, rows);
-                    // Resize the new tab to calculate pane geometries
-                    self.resize_all_panes();
-                    self.request_redraw();
+                let (cols, rows) = if let Some(renderer) = &self.renderer {
+                    renderer.terminal_size()
+                } else {
+                    return;
+                };
+                self.create_tab(cols, rows);
+                // Resize the new tab to calculate pane geometries
+                self.resize_all_panes();
+                self.needs_redraw = true;
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.force_full_redraw();
                 }
+                self.request_redraw();
             }
             Action::ClosePane => {
                 self.close_active_pane();
@@ -2477,11 +2497,6 @@ impl App {
             self.resize_all_panes();
             self.needs_redraw = true;
             self.request_redraw();
-            log::info!(
-                "Split pane (horizontal={}), new pane {}",
-                horizontal,
-                pane_id.0
-            );
         }
     }
 
@@ -2855,23 +2870,21 @@ impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(feature = "render_timing")]
         let start = std::time::Instant::now();
-        if self.window.is_none() {
+      if self.window.is_none() {
             self.create_window(event_loop);
         }
-        #[cfg(feature = "render_timing")]
-        log::info!("App resumed (window creation): {:?}", start.elapsed());
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::ShowWindow => {
-                log::info!("Received signal to show window");
+   
                 if self.window.is_none() {
                     self.create_window(event_loop);
                 }
             }
             UserEvent::Tick => {
-                log::info!("[MAIN] Tick received");
+   
                 // Check for fatal render errors from previous frames
                 if self.render_fatal_error {
                     log::error!("Fatal render error occurred, exiting");
@@ -3011,16 +3024,6 @@ impl ApplicationHandler<UserEvent> for App {
                         let _ = proxy.send_event(UserEvent::Tick);
                     }
                 }
-
-                // Log every tick during benchmark for analysis (only with render_timing feature)
-                #[cfg(feature = "render_timing")]
-                {
-                    let tick_time = tick_start.elapsed();
-                    if tick_time.as_millis() > 5 {
-                        log::info!("[TICK] render={:?} total={:?} has_more={} rendered={}",
-                            render_time, tick_time, any_has_more, should_render);
-                    }
-                }
             }
             UserEvent::ConfigReloaded => {
                 self.reload_config();
@@ -3036,7 +3039,7 @@ impl ApplicationHandler<UserEvent> for App {
     ) {
         match event {
             WindowEvent::CloseRequested => {
-                log::info!("Window close requested - hiding window");
+   
                 self.destroy_window();
                 // Don't exit - keep running headless
             }
@@ -3046,7 +3049,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
 
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                log::info!("Scale factor changed to {}", scale_factor);
+   
                 let should_resize = if let Some(renderer) = &mut self.renderer {
                     renderer.set_scale_factor(scale_factor)
                 } else {
@@ -3085,23 +3088,45 @@ impl ApplicationHandler<UserEvent> for App {
                 };
 
                 if lines != 0 {
-                    if self.has_mouse_tracking() {
-                        if let Some(renderer) = &self.renderer {
-                            if let Some((col, row)) = renderer.pixel_to_cell(
-                                self.cursor_position.x,
-                                self.cursor_position.y,
-                            ) {
-                                let button = if lines > 0 { 64 } else { 65 };
-                                let count = lines.abs().min(3);
-                                for _ in 0..count {
-                                    self.send_mouse_event(
-                                        button, col as u16, row as u16, true,
-                                        false,
-                                    );
+                    if let Some(tab) = self.active_tab() {
+                        if let Some(pane_geom) = tab.split_root.find_pane_at_pixel(
+                            self.cursor_position.x,
+                            self.cursor_position.y,
+                        ) {
+                            if let Some(renderer) = &self.renderer {
+                                if let Some((col, row)) = renderer.pane_pixel_to_cell(
+                                    self.cursor_position.x,
+                                    self.cursor_position.y,
+                                    pane_geom.x,
+                                    pane_geom.y,
+                                    pane_geom.width,
+                                    pane_geom.height,
+                                    pane_geom.cols,
+                                    pane_geom.rows,
+                                ) {
+                                    if self.has_mouse_tracking_for_pane(pane_geom.pane_id) {
+                                        let button = if lines > 0 { 64 } else { 65 };
+                                        let count = lines.abs().min(3);
+                                        let modifiers = self.get_mouse_modifiers();
+                                        for _ in 0..count {
+                                            if let Some(active_tab) = self.active_tab_mut() {
+                                                if let Some(pane) = active_tab.panes.get_mut(&pane_geom.pane_id) {
+                                                    let seq = pane.terminal.encode_mouse(
+                                                        button, col as u16, row as u16, true, false,
+                                                        modifiers,
+                                                    );
+                                                    if !seq.is_empty() {
+                                                        pane.pty.write(&seq);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
-                    } else if let Some(tab) = self.active_tab_mut() {
+                    }
+                    if let Some(tab) = self.active_tab_mut() {
                         // Positive lines = scroll wheel up = go into history (increase offset)
                         if let Some(pane) = tab.active_pane_mut() {
                             pane.terminal.scroll(lines);
@@ -3114,48 +3139,146 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_position = position;
 
-                let is_selecting =
-                    self.active_pane().map(|p| p.is_selecting).unwrap_or(false);
+                // Find the pane under the mouse for pane-aware coordinate conversion
+                let pane_geom = if let Some(tab) = self.active_tab() {
+                    tab.split_root.find_pane_at_pixel(position.x, position.y)
+                } else {
+                    None
+                };
 
-                if is_selecting && self.has_mouse_tracking() {
-                    // Send mouse drag/motion events to PTY for apps like Neovim
-                    if let Some(renderer) = &self.renderer {
-                        if let Some((col, row)) =
-                            renderer.pixel_to_cell(position.x, position.y)
-                        {
-                            // Button 0 (left) with motion flag
-                            self.send_mouse_event(
-                                0, col as u16, row as u16, true, true,
-                            );
+                // Switch focus if dragging on a different pane
+                if self.mouse_down_pos.is_some() {
+                    if let Some(geom) = &pane_geom {
+                        if let Some(tab) = self.active_tab_mut() {
+                            if tab.active_pane != geom.pane_id {
+                                if tab.focus_pane_by_id(geom.pane_id) {
+                                    self.needs_redraw = true;
+                                }
+                            }
                         }
                     }
-                } else if is_selecting && !self.has_mouse_tracking() {
+                }
+
+                // Check is_selecting on both the active pane and the pane under the mouse
+                let active_is_selecting =
+                    self.active_pane().map(|p| p.is_selecting).unwrap_or(false);
+                let mouse_pane_is_selecting = pane_geom
+                    .as_ref()
+                    .and_then(|g| self.active_tab().and_then(|t| t.panes.get(&g.pane_id)))
+                    .map(|p| p.is_selecting)
+                    .unwrap_or(false);
+                let is_selecting = active_is_selecting || mouse_pane_is_selecting;
+
+                let mouse_tracking = pane_geom
+                    .as_ref()
+                    .map(|g| self.has_mouse_tracking_for_pane(g.pane_id))
+                    .unwrap_or(false);
+
+                if is_selecting && mouse_tracking {
+                    let modifiers = self.get_mouse_modifiers();
+                    // Send mouse drag/motion events to PTY for apps like Neovim
+                    if let Some(renderer) = &self.renderer {
+                         if let Some(geom) = pane_geom {
+                             if let Some((col, row)) = renderer.pane_pixel_to_cell(
+                                 position.x, position.y,
+                                 geom.x, geom.y,
+                                 geom.width, geom.height,
+                                 geom.cols, geom.rows,
+                             ) {
+                                // Button 0 (left) with motion flag
+                                if let Some(active_tab) = self.active_tab_mut() {
+                                    if let Some(pane) = active_tab.panes.get_mut(&geom.pane_id) {
+                                        let seq = pane.terminal.encode_mouse(
+                                            0, col as u16, row as u16, true, true,
+                                            modifiers,
+                                        );
+                                        if !seq.is_empty() {
+                                            pane.pty.write(&seq);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Also update terminal-native selection for rendering
+                    if let Some(renderer) = &self.renderer {
+                        if let Some(geom) = pane_geom {
+                            if let Some((col, screen_row)) = renderer.pane_pixel_to_cell(
+                                position.x, position.y,
+                                geom.x, geom.y,
+                                geom.width, geom.height,
+                                geom.cols, geom.rows,
+                            ) {
+                                let scroll_offset = if let Some(tab) = self.active_tab() {
+                                    tab.panes.get(&geom.pane_id)
+                                        .map(|p| p.terminal.scroll_offset)
+                                        .unwrap_or(0)
+                                } else { 0 };
+                                let content_row =
+                                    screen_row as isize - scroll_offset as isize;
+
+                                if let Some(active_tab) = self.active_tab_mut() {
+                                    if let Some(pane) = active_tab.panes.get_mut(&geom.pane_id) {
+                                        if let Some(ref mut selection) =
+                                            pane.selection
+                                        {
+                                            selection.end = CellPosition {
+                                                col,
+                                                row: content_row,
+                                            };
+                                            // Force GPU buffer upload so selection renders correctly
+                                            if let Some(renderer) = &mut self.renderer {
+                                                renderer.force_full_redraw();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if is_selecting && !mouse_tracking {
                     // Terminal-native selection
                     if let Some(renderer) = &self.renderer {
-                        if let Some((col, screen_row)) =
-                            renderer.pixel_to_cell(position.x, position.y)
-                        {
-                            let scroll_offset = self.get_scroll_offset();
-                            let content_row =
-                                screen_row as isize - scroll_offset as isize;
+                        if let Some(geom) = pane_geom {
+                            if let Some((col, screen_row)) = renderer.pane_pixel_to_cell(
+                                position.x, position.y,
+                                geom.x, geom.y,
+                                geom.width, geom.height,
+                                geom.cols, geom.rows,
+                            ) {
+                                let scroll_offset = if let Some(tab) = self.active_tab() {
+                                    tab.panes.get(&geom.pane_id)
+                                        .map(|p| p.terminal.scroll_offset)
+                                        .unwrap_or(0)
+                                } else { 0 };
+                                let content_row =
+                                    screen_row as isize - scroll_offset as isize;
 
-                            if let Some(tab) = self.active_tab_mut() {
-                                if let Some(pane) = tab.active_pane_mut() {
-                                    if let Some(ref mut selection) =
-                                        pane.selection
-                                    {
-                                        selection.end = CellPosition {
-                                            col,
-                                            row: content_row,
-                                        };
-                                        self.request_redraw();
+                                if let Some(active_tab) = self.active_tab_mut() {
+                                    if let Some(pane) = active_tab.panes.get_mut(&geom.pane_id) {
+                                        if let Some(ref mut selection) =
+                                            pane.selection
+                                        {
+                                            selection.end = CellPosition {
+                                                col,
+                                                row: content_row,
+                                            };
+                                            if let Some(renderer) = &mut self.renderer {
+                                                renderer.force_full_redraw();
+                                            }
+                                            self.request_redraw();
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 } else if let Some(down_pos) = self.mouse_down_pos {
-                    if !self.has_mouse_tracking() {
+                    let mouse_pane_tracking = pane_geom
+                        .as_ref()
+                        .map(|g| self.has_mouse_tracking_for_pane(g.pane_id))
+                        .unwrap_or(false);
+                    if !mouse_pane_tracking {
                         let dx = position.x - down_pos.x;
                         let dy = position.y - down_pos.y;
                         let distance_sq = dx * dx + dy * dy;
@@ -3170,40 +3293,56 @@ impl ApplicationHandler<UserEvent> for App {
                         if distance_sq > threshold * threshold {
                             // Dragged far enough, start selection
                             if let Some(renderer) = &self.renderer {
-                                if let Some((start_col, start_screen_row)) =
-                                    renderer
-                                        .pixel_to_cell(down_pos.x, down_pos.y)
-                                {
-                                    if let Some((end_col, end_screen_row)) =
-                                        renderer.pixel_to_cell(
-                                            position.x, position.y,
+                                if let Some(geom) = pane_geom {
+                                    if let Some((start_col, start_screen_row)) =
+                                        renderer.pane_pixel_to_cell(
+                                            down_pos.x, down_pos.y,
+                                            geom.x, geom.y,
+                                            geom.width, geom.height,
+                                            geom.cols, geom.rows,
                                         )
                                     {
-                                        let scroll_offset =
-                                            self.get_scroll_offset() as isize;
-                                        let start_pos = CellPosition {
-                                            col: start_col,
-                                            row: start_screen_row as isize
-                                                - scroll_offset,
-                                        };
-                                        let end_pos = CellPosition {
-                                            col: end_col,
-                                            row: end_screen_row as isize
-                                                - scroll_offset,
-                                        };
-
-                                        if let Some(tab) = self.active_tab_mut()
+                                        if let Some((end_col, end_screen_row)) =
+                                            renderer.pane_pixel_to_cell(
+                                                position.x, position.y,
+                                                geom.x, geom.y,
+                                                geom.width, geom.height,
+                                                geom.cols, geom.rows,
+                                            )
                                         {
-                                            if let Some(pane) =
-                                                tab.active_pane_mut()
+                                            let scroll_offset = if let Some(tab) = self.active_tab() {
+                                                tab.panes.get(&geom.pane_id)
+                                                    .map(|p| p.terminal.scroll_offset)
+                                                    .unwrap_or(0) as isize
+                                            } else { 0 };
+                                            let start_pos = CellPosition {
+                                                col: start_col,
+                                                row: start_screen_row as isize
+                                                    - scroll_offset,
+                                            };
+                                            let end_pos = CellPosition {
+                                                col: end_col,
+                                                row: end_screen_row as isize
+                                                    - scroll_offset,
+                                            };
+
+                                            if let Some(active_tab) = self.active_tab_mut()
                                             {
-                                                pane.selection =
-                                                    Some(Selection {
-                                                        start: start_pos,
-                                                        end: end_pos,
-                                                    });
-                                                pane.is_selecting = true;
-                                                self.request_redraw();
+                                                if let Some(pane) =
+                                                    active_tab.panes.get_mut(&geom.pane_id)
+                                                {
+                                                    pane.selection =
+                                                        Some(Selection {
+                                                            start: start_pos,
+                                                            end: end_pos,
+                                                        });
+                                                    pane.is_selecting = true;
+                                                    // Force GPU buffer upload so selection renders correctly
+                                                    if let Some(renderer) = &mut self.renderer {
+                                                        renderer.force_full_redraw();
+                                                    }
+                                                    self.request_redraw();
+                                                }
                                             }
                                         }
                                     }
@@ -3222,33 +3361,73 @@ impl ApplicationHandler<UserEvent> for App {
                     _ => return,
                 };
 
-                if self.has_mouse_tracking() {
+          // Find the pane under the mouse for pane-aware coordinate conversion
+                let pane_geom = if let Some(tab) = self.active_tab() {
+                    tab.split_root.find_pane_at_pixel(
+                        self.cursor_position.x,
+                        self.cursor_position.y,
+                    )
+                } else {
+                    None
+                };
+
+                // Switch focus if clicking on a different pane
+                if let Some(geom) = &pane_geom {
+                    if let Some(tab) = self.active_tab_mut() {
+                        if tab.active_pane != geom.pane_id {
+                            if tab.focus_pane_by_id(geom.pane_id) {
+                                self.needs_redraw = true;
+                            }
+                        }
+                    }
+                }
+
+                    let mouse_tracking = pane_geom
+                        .as_ref()
+                        .map(|g| self.has_mouse_tracking_for_pane(g.pane_id))
+                        .unwrap_or(false);
+                    if mouse_tracking {
                     if let Some(renderer) = &self.renderer {
-                        if let Some((col, row)) = renderer.pixel_to_cell(
-                            self.cursor_position.x,
-                            self.cursor_position.y,
-                        ) {
-                            let pressed = state == ElementState::Pressed;
-                            self.send_mouse_event(
-                                button_code,
-                                col as u16,
-                                row as u16,
-                                pressed,
-                                false,
-                            );
-                            if button == MouseButton::Left {
-                                if let Some(tab) = self.active_tab_mut() {
-                                    if let Some(pane) = tab.active_pane_mut() {
-                                        pane.is_selecting = pressed;
+                        if let Some(geom) = pane_geom {
+                            if let Some((col, row)) = renderer.pane_pixel_to_cell(
+                                self.cursor_position.x,
+                                self.cursor_position.y,
+                                geom.x, geom.y,
+                                geom.width, geom.height,
+                                geom.cols, geom.rows,
+                            ) {
+                                let pressed = state == ElementState::Pressed;
+                                let modifiers = self.get_mouse_modifiers();
+                                if let Some(active_tab) = self.active_tab_mut() {
+                                    if let Some(pane) = active_tab.panes.get_mut(&geom.pane_id) {
+                                        let seq = pane.terminal.encode_mouse(
+                                            button_code,
+                                            col as u16,
+                                            row as u16,
+                                            pressed,
+                                            false,
+                                            modifiers,
+                                        );
+                                        if !seq.is_empty() {
+                                            pane.pty.write(&seq);
+                                        }
+                                        if button == MouseButton::Left {
+                                            pane.is_selecting = pressed;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                    if let Some(tab) = self.active_tab_mut() {
-                        if let Some(pane) = tab.active_pane_mut() {
-                            pane.selection = None;
+                    if mouse_tracking {
+                        if let Some(tab) = self.active_tab_mut() {
+                            if let Some(pane) = tab.active_pane_mut() {
+                                pane.selection = None;
+                            }
                         }
+                    }
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.force_full_redraw();
                     }
                 } else if button == MouseButton::Left {
                     match state {
@@ -3259,6 +3438,9 @@ impl ApplicationHandler<UserEvent> for App {
                                     pane.selection = None;
                                     pane.is_selecting = false;
                                 }
+                            }
+                            if let Some(renderer) = &mut self.renderer {
+                                renderer.force_full_redraw();
                             }
                         }
                         ElementState::Released => {
@@ -3313,12 +3495,21 @@ impl ApplicationHandler<UserEvent> for App {
                         dl[0] != 0 || dl[1] != 0 || dl[2] != 0 || dl[3] != 0
                     })
                 });
-                let need_render = any_dirty
+               let need_render = any_dirty
                     || self.needs_redraw
                     || !self.edge_glows.is_empty()
                     || self.tabs.iter().any(|tab| {
                         tab.panes.values().any(|pane| pane.terminal.image_storage.has_animations())
-                    });
+                    })
+                    || self.tabs.iter().any(|tab| {
+                        tab.panes.values().any(|pane| {
+                            pane.selection.is_some() || pane.is_selecting
+                        })
+                    })
+                    || self.renderer.as_ref().map(|r| r.has_pending_redraw()).unwrap_or(false);
+
+                if need_render {
+                }
 
                 if !need_render {
                     return;
@@ -3335,33 +3526,11 @@ impl ApplicationHandler<UserEvent> for App {
                 // Log cumulative stats every second (only with render_timing feature)
                 #[cfg(feature = "render_timing")]
                 if self.last_stats_log.elapsed() >= Duration::from_secs(1) {
-                    let parse_ms = self.total_parse_ns as f64 / 1_000_000.0;
-                    let render_ms = self.total_render_ns as f64 / 1_000_000.0;
-                    log::info!(
-                        "STATS: parse={:.1}ms/{} render={:.1}ms/{} ratio={:.2}",
-                        parse_ms,
-                        self.parse_count,
-                        render_ms,
-                        self.render_count,
-                        if parse_ms > 0.0 {
-                            render_ms / parse_ms
-                        } else {
-                            0.0
-                        }
-                    );
                     self.total_parse_ns = 0;
                     self.total_render_ns = 0;
                     self.parse_count = 0;
                     self.render_count = 0;
-                    self.last_stats_log = std::time::Instant::now();
-                }
-
-                #[cfg(feature = "render_timing")]
-                {
-                    let frame_time = frame_start.elapsed();
-                    if frame_time.as_millis() > 16 {
-                        log::info!("Slow frame: {:?}", frame_time);
-                    }
+                self.last_stats_log = std::time::Instant::now();
                 }
             }
 
@@ -3369,10 +3538,9 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // Check if all tabs have exited
         if self.tabs.is_empty() {
-            log::info!("All tabs closed, exiting");
             event_loop.exit();
             return;
         }
@@ -3382,7 +3550,6 @@ impl ApplicationHandler<UserEvent> for App {
         let mut tabs_removed = false;
         while i < self.tabs.len() {
             if self.tabs[i].child_exited() {
-                log::info!("Tab {} shell exited", i);
                 self.tabs.remove(i);
                 tabs_removed = true;
                 if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
@@ -3403,7 +3570,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
 
         if self.tabs.is_empty() {
-            log::info!("All tabs closed, exiting");
+ 
             event_loop.exit();
             return;
         }
@@ -3494,7 +3661,7 @@ fn setup_config_watcher(
         return None;
     }
 
-    log::info!("Config hot-reload enabled, watching {:?}", watch_path);
+ 
     Some(watcher)
 }
 
@@ -3504,11 +3671,11 @@ fn main() {
     )
     .init();
 
-    log::info!("Starting ZTerm");
+ 
 
     // Check for existing instance
     if signal_existing_instance() {
-        log::info!("Signaled existing instance, exiting");
+ 
         return;
     }
 
