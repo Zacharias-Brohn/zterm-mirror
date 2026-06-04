@@ -1,5 +1,6 @@
 use crate::vt_parser::*;
 
+#[allow(dead_code)]
 pub struct DummyHandler {
     pub text: String,
     pub osc_calls: Vec<Vec<u8>>,
